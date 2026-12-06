@@ -1,0 +1,1056 @@
+import sqlite3
+from pathlib import Path
+from datetime import datetime, date, timedelta
+from contextlib import closing
+
+from textual.app import App, ComposeResult
+from textual.containers import Vertical
+from textual.screen import ModalScreen
+from textual.widgets import Header, Footer, Static, Input, Button
+from rich.text import Text
+
+DB_PATH = Path(__file__).with_name("study_planner.db")
+
+# ---------------- SETTINGS ----------------
+
+DEFAULT_GOAL_MINUTES = 180
+POMO_FOCUS_MINUTES = 25
+POMO_BREAK_MINUTES = 5
+
+
+# ---------------- DATABASE ----------------
+
+def connect_db():
+    return sqlite3.connect(DB_PATH)
+
+
+def initialize_database():
+    with closing(connect_db()) as db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS study_sessions_v2 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                subject TEXT NOT NULL,
+                start_at TEXT NOT NULL,
+                end_at TEXT NOT NULL,
+                duration_seconds INTEGER NOT NULL
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS active_session_v2 (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                subject TEXT NOT NULL,
+                start_at TEXT NOT NULL,
+                elapsed_seconds INTEGER DEFAULT 0,
+                paused INTEGER DEFAULT 0
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        """)
+        db.execute("""
+            INSERT OR IGNORE INTO app_settings (key, value)
+            VALUES ('daily_goal_minutes', ?)
+        """, (str(DEFAULT_GOAL_MINUTES),))
+        db.commit()
+
+
+# ---------------- HELPERS ----------------
+
+def format_duration(seconds):
+    seconds = max(0, int(seconds))
+    hours = seconds // 3600
+    minutes = (seconds % 3600) // 60
+    secs = seconds % 60
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def make_bar(percent, width=24):
+    filled = max(0, min(width, int(width * percent / 100)))
+    return "[" + "█" * filled + "░" * (width - filled) + f"] {percent:.0f}%"
+
+
+BIG_DIGITS = {
+    "0": [" ███ ", "█   █", "█   █", "█   █", " ███ "],
+    "1": ["  █  ", " ██  ", "  █  ", "  █  ", " ███ "],
+    "2": [" ███ ", "█   █", "   █ ", "  █  ", "█████"],
+    "3": ["████ ", "    █", " ███ ", "    █", "████ "],
+    "4": ["█  █ ", "█  █ ", "█████", "   █ ", "   █ "],
+    "5": ["█████", "█    ", "████ ", "    █", "████ "],
+    "6": [" ███ ", "█    ", "████ ", "█   █", " ███ "],
+    "7": ["█████", "    █", "   █ ", "  █  ", "  █  "],
+    "8": [" ███ ", "█   █", " ███ ", "█   █", " ███ "],
+    "9": [" ███ ", "█   █", " ████", "    █", " ███ "],
+    ":": ["     ", "  █  ", "     ", "  █  ", "     "],
+}
+
+
+def make_big_timer(value):
+    lines = ["", "", "", "", ""]
+    for char in value:
+        digit = BIG_DIGITS.get(char, BIG_DIGITS["0"])
+        for i in range(5):
+            lines[i] += digit[i] + "  "
+    return "\n".join(lines)
+
+
+# ---------------- DELETE CONFIRMATION ----------------
+
+class ConfirmDeleteScreen(ModalScreen[bool]):
+    CSS = """
+    ConfirmDeleteScreen {
+        align: center middle;
+        background: $background 70%;
+    }
+    #confirm-box {
+        width: 90%;
+        max-width: 48;
+        height: auto;
+        padding: 2;
+        border: round #d79921;
+        background: #3c3836;
+    }
+    #confirm-message {
+        color: #ebdbb2;
+        text-align: center;
+        padding: 1;
+        height: auto;
+    }
+    #confirm-box Button {
+        width: 100%;
+        margin-top: 1;
+    }
+    """
+
+    def __init__(self, session_id):
+        super().__init__()
+        self.session_id = session_id
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="confirm-box"):
+            yield Static(
+                f"Delete study session #{self.session_id}?\nThis action cannot be undone.",
+                id="confirm-message"
+            )
+            yield Button("YES, DELETE", id="yes-delete", variant="error")
+            yield Button("CANCEL", id="cancel-delete")
+
+    def on_button_pressed(self, event):
+        self.dismiss(event.button.id == "yes-delete")
+
+
+# ---------------- APPLICATION ----------------
+
+class StudyTracker(App):
+
+    CSS = """
+    #start {
+        background: #689d6a;
+        color: #282828;
+        text-style: bold;
+    }
+
+
+    /* Daily Goal - Purple */
+    #save-goal {
+        background: #d79921;
+        color: #282828;
+        border: round #fabd2f;
+        text-style: bold;
+    }
+
+    #save-goal:hover {
+        background: #fabd2f;
+        color: #282828;
+    }
+    /* Start Pomodoro - Blue */
+    #pomo-start {
+        background: #458588;
+        color: #fbf1c7;
+        border: round #83a598;
+        text-style: bold;
+    }
+
+    #pomo-start:hover {
+        background: #83a598;
+        color: #282828;
+    }
+
+    /* Stop Pomodoro - Red */
+    #pomo-stop {
+        background: #cc241d;
+        color: #fbf1c7;
+        border: round #fb4934;
+        text-style: bold;
+    }
+
+    #pomo-stop:hover {
+        background: #fb4934;
+        color: #282828;
+    }
+
+
+
+    Screen {
+        background: #282828;
+        color: #ebdbb2;
+    }
+
+    #main {
+        padding: 1 2;
+        height: 1fr;
+        overflow-y: auto;
+    }
+
+    #title {
+        color: #fabd2f;
+        text-style: bold;
+        text-align: center;
+        padding: 1;
+    }
+
+    .section-title {
+        color: #d79921;
+        text-style: bold;
+        margin-top: 2;
+        margin-bottom: 1;
+    }
+
+    Input {
+        background: #3c3836;
+        color: #ebdbb2;
+        border: round #d79921;
+        margin-bottom: 1;
+        width: 100%;
+    }
+
+    Input:focus {
+        border: round #fabd2f;
+    }
+
+    Button {
+        width: 100%;
+        height: 3;
+        margin: 0 0 1 0;
+        background: #504945;
+        color: #ebdbb2;
+        border: round #665c54;
+    }
+
+    Button:hover {
+        background: #665c54;
+    }
+
+    #action-buttons {
+        width: 100%;
+        height: auto;
+        margin-bottom: 1;
+    }
+
+    #start {
+        background: #689d6a;
+        color: #282828;
+        text-style: bold;
+    }
+
+    #pause {
+        background: #d79921;
+        color: #282828;
+        text-style: bold;
+    }
+
+    #finish, #delete {
+        background: #cc241d;
+        color: #fbf1c7;
+        text-style: bold;
+    }
+
+    #timer-panel {
+        background: #3c3836;
+        border: round #d79921;
+        padding: 1;
+        margin: 1 0 2 0;
+        height: auto;
+        min-height: 12;
+        width: 100%;
+    }
+
+    #timer-display {
+        color: #fabd2f;
+        text-style: bold;
+        text-align: center;
+        content-align: center middle;
+        height: 7;
+        width: 100%;
+    }
+
+    #timer-status {
+        color: #b8bb26;
+        text-style: bold;
+        text-align: center;
+        content-align: center middle;
+        height: 3;
+        width: 100%;
+    }
+
+    #statistics, #weekly, #goal-panel, .history-card {
+        color: #ebdbb2;
+        border: round #665c54;
+        background: #3c3836;
+        padding: 1 2;
+        height: auto;
+        width: 100%;
+    }
+
+    #history {
+        height: auto;
+        width: 100%;
+        margin-bottom: 2;
+    }
+
+    .history-card {
+        margin-bottom: 1;
+    }
+
+    .card-subject {
+        color: #fabd2f;
+        text-style: bold;
+        padding-bottom: 1;
+    }
+
+    .card-duration {
+        color: #b8bb26;
+        text-style: bold;
+        padding-bottom: 1;
+    }
+
+    .card-details {
+        color: #d5c4a1;
+    }
+
+    .card-id {
+        color: #928374;
+        text-align: right;
+    }
+
+    #status {
+        color: #b8bb26;
+        padding: 1;
+        height: auto;
+        width: 100%;
+    }
+
+
+    /* BEAUTIFUL DAILY GOAL PANEL */
+    #goal-panel {
+        background: #32302f;
+        color: #ebdbb2;
+        border: round #d79921;
+        padding: 2;
+        margin: 1 0 2 0;
+        height: auto;
+        min-height: 9;
+        width: 100%;
+        text-style: bold;
+    }
+
+    #goal-input {
+        background: #3c3836;
+        color: #fabd2f;
+        border: round #d79921;
+        padding: 0 1;
+        margin-bottom: 1;
+    }
+
+    #goal-input:focus {
+        border: round #fabd2f;
+        background: #504945;
+    }
+
+
+
+    #weekly {
+        background: #32302f;
+        color: #ebdbb2;
+        border: round #d79921;
+        padding: 2;
+        margin: 1 0 2 0;
+        height: auto;
+        min-height: 15;
+        width: 100%;
+    }
+
+    """
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+
+        with Vertical(id="main"):
+            yield Static("✦ GRUVBOX STUDY TRACKER ✦", id="title")
+
+            yield Static("START A STUDY SESSION", classes="section-title")
+            yield Input(
+                placeholder="What are you studying? (e.g. Mathematics)",
+                id="subject"
+            )
+
+            with Vertical(id="action-buttons"):
+                yield Button("START STUDY", id="start", variant="success")
+                yield Button("PAUSE / RESUME", id="pause")
+                yield Button("FINISH STUDY", id="finish", variant="warning")
+
+            yield Static("✦ FOCUS TIMER ✦", classes="section-title")
+            with Vertical(id="timer-panel"):
+                yield Static(make_big_timer("00:00:00"), id="timer-display")
+                yield Static("✦ READY TO FOCUS ✦", id="timer-status")
+
+            yield Static("✦ DAILY GOAL ✦", classes="section-title")
+            yield Static("Loading goal...", id="goal-panel")
+            yield Input(placeholder="Daily goal in minutes (e.g. 180)", id="goal-input")
+            yield Button("SAVE DAILY GOAL", id="save-goal")
+
+            yield Static("✦ POMODORO TIMER ✦", classes="section-title")
+            yield Static("25 min focus / 5 min break", id="pomo-status")
+            yield Button("START POMODORO", id="pomo-start")
+            yield Button("STOP POMODORO", id="pomo-stop")
+
+            yield Static("✦ STUDY STATISTICS ✦", classes="section-title")
+            yield Static("Loading statistics...", id="statistics")
+
+            yield Static("✦ WEEKLY STUDY PROGRESS ✦", classes="section-title")
+            yield Static("Loading chart...", id="weekly")
+
+            yield Static("✦ MY STUDY HISTORY ✦", classes="section-title")
+            yield Input(placeholder="Search by subject or date (YYYY-MM-DD)", id="search")
+            yield Vertical(id="history")
+
+            yield Input(placeholder="Enter session ID to delete", id="delete_id")
+            yield Button("DELETE SELECTED SESSION", id="delete", variant="error")
+
+            yield Static("Ready. Have a productive day!", id="status")
+
+        yield Footer()
+
+
+    def on_mount(self):
+        self.history_rows = []
+        self.pomo_running = False
+        self.pomo_phase = "focus"
+        self.pomo_end = None
+        self.refresh_history()
+        self.update_all()
+        self.set_interval(1, self.timer_tick)
+
+    # ---------------- GENERAL HELPERS ----------------
+
+    def set_status(self, message):
+        self.query_one("#status", Static).update(message)
+
+    def get_goal_minutes(self):
+        with closing(connect_db()) as db:
+            row = db.execute(
+                "SELECT value FROM app_settings WHERE key = 'daily_goal_minutes'"
+            ).fetchone()
+        return max(1, int(row[0])) if row else DEFAULT_GOAL_MINUTES
+
+    def get_active_session(self):
+        with closing(connect_db()) as db:
+            return db.execute(
+                "SELECT * FROM active_session_v2 WHERE id = 1"
+            ).fetchone()
+
+    def get_elapsed(self, session):
+        if not session:
+            return 0
+        start_at = session[2]
+        elapsed_seconds = int(session[3])
+        paused = int(session[4])
+        if paused:
+            return elapsed_seconds
+        start = datetime.fromisoformat(start_at)
+        extra = int((datetime.now() - start).total_seconds())
+        return max(0, elapsed_seconds + extra)
+
+    def get_today_seconds(self):
+        today = date.today().isoformat()
+        with closing(connect_db()) as db:
+            rows = db.execute("""
+                SELECT duration_seconds FROM study_sessions_v2
+                WHERE substr(start_at, 1, 10) = ?
+            """, (today,)).fetchall()
+
+        total = sum(row[0] for row in rows)
+        active = self.get_active_session()
+        if active and active[2][:10] == today:
+            total += self.get_elapsed(active)
+        return total
+
+    def update_all(self):
+        self.update_timer_display()
+        self.update_goal()
+        self.update_statistics()
+        self.update_weekly()
+
+    # ---------------- STUDY TIMER ----------------
+
+    def update_timer_display(self):
+        session = self.get_active_session()
+        if not session:
+            self.query_one("#timer-display", Static).update(
+                make_big_timer("00:00:00")
+            )
+            self.query_one("#timer-status", Static).update("✦ READY TO FOCUS ✦")
+            return
+
+        subject = session[1]
+        paused = int(session[4])
+        elapsed = self.get_elapsed(session)
+
+        self.query_one("#timer-display", Static).update(
+            make_big_timer(format_duration(elapsed))
+        )
+        message = f"Ⅱ PAUSED | {subject}" if paused else f"● FOCUSING ON: {subject}"
+        self.query_one("#timer-status", Static).update(message)
+
+    def start_study(self):
+        subject = self.query_one("#subject", Input).value.strip()
+        if not subject:
+            self.set_status("Please enter the subject first.")
+            return
+        if self.get_active_session():
+            self.set_status("A session is already active. Finish it first.")
+            return
+
+        now = datetime.now().isoformat(timespec="seconds")
+        with closing(connect_db()) as db:
+            db.execute("""
+                INSERT INTO active_session_v2
+                (id, subject, start_at, elapsed_seconds, paused)
+                VALUES (1, ?, ?, 0, 0)
+            """, (subject, now))
+            db.commit()
+
+        self.query_one("#subject", Input).value = ""
+        self.update_all()
+        self.set_status(f"Started studying {subject}!")
+
+    def pause_resume_study(self):
+        session = self.get_active_session()
+        if not session:
+            self.set_status("There is no active study session.")
+            return
+
+        subject = session[1]
+        elapsed = self.get_elapsed(session)
+        paused = int(session[4])
+
+        with closing(connect_db()) as db:
+            if not paused:
+                db.execute("""
+                    UPDATE active_session_v2
+                    SET elapsed_seconds = ?, paused = 1
+                    WHERE id = 1
+                """, (elapsed,))
+                self.set_status("Study timer paused.")
+            else:
+                new_start = (
+                    datetime.now() - timedelta(seconds=elapsed)
+                ).isoformat(timespec="seconds")
+                db.execute("""
+                    UPDATE active_session_v2
+                    SET start_at = ?, paused = 0
+                    WHERE id = 1
+                """, (new_start,))
+                self.set_status(f"Resumed studying {subject}.")
+            db.commit()
+
+        self.update_all()
+
+    def finish_study(self):
+        session = self.get_active_session()
+        if not session:
+            self.set_status("There is no active session.")
+            return
+
+        subject = session[1]
+        start_at = session[2]
+        duration = self.get_elapsed(session)
+        end_at = datetime.now().isoformat(timespec="seconds")
+
+        with closing(connect_db()) as db:
+            db.execute("""
+                INSERT INTO study_sessions_v2
+                (subject, start_at, end_at, duration_seconds)
+                VALUES (?, ?, ?, ?)
+            """, (subject, start_at, end_at, duration))
+            db.execute("DELETE FROM active_session_v2 WHERE id = 1")
+            db.commit()
+
+        self.refresh_history()
+        self.update_all()
+        self.set_status(
+            f"Finished {subject}! Total time: {format_duration(duration)}"
+        )
+
+    # ---------------- DAILY GOAL ----------------
+
+
+    def update_goal(self):
+        goal_minutes = self.get_goal_minutes()
+        studied = self.get_today_seconds()
+        goal_seconds = goal_minutes * 60
+        percent = min(100, studied / goal_seconds * 100)
+        remaining = max(0, goal_seconds - studied)
+
+        filled = int(32 * percent / 100)
+
+        panel = Text()
+        panel.append("✦ DAILY PROGRESS ✦\n\n", style="bold #fabd2f")
+
+        panel.append("Studied: ", style="#ebdbb2")
+        panel.append(format_duration(studied), style="bold #fabd2f")
+        panel.append(f" / {goal_minutes} minutes\n\n", style="#ebdbb2")
+
+        panel.append("▰" * filled, style="bold #fabd2f")
+        panel.append("▱" * (32 - filled), style="#665c54")
+        panel.append(f"  {percent:.0f}%\n\n", style="bold #fabd2f")
+
+        panel.append("Remaining: ", style="#ebdbb2")
+        panel.append(format_duration(remaining), style="bold #d79921")
+
+        if studied >= goal_seconds:
+            panel.append("\n\n✦ DAILY GOAL COMPLETED! ✦", style="bold #b8bb26")
+        elif percent >= 50:
+            panel.append("\n\n✦ GREAT WORK! KEEP GOING! ✦", style="bold #b8bb26")
+        else:
+            panel.append("\n\n✦ KEEP GOING! YOU'RE ON TRACK! ✦", style="bold #fabd2f")
+
+        self.query_one("#goal-panel", Static).update(panel)
+
+
+
+    def save_goal(self):
+        value = self.query_one("#goal-input", Input).value.strip()
+
+        try:
+            minutes = int(value)
+            if minutes < 1 or minutes > 1440:
+                raise ValueError
+        except ValueError:
+            self.set_status("Enter a goal between 1 and 1440 minutes.")
+            return
+
+        with closing(connect_db()) as db:
+            db.execute("""
+                INSERT INTO app_settings (key, value)
+                VALUES ('daily_goal_minutes', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """, (str(minutes),))
+            db.commit()
+
+        self.query_one("#goal-input", Input).value = ""
+        self.update_goal()
+        self.set_status(f"Daily goal saved: {minutes} minutes.")
+
+    # ---------------- POMODORO ----------------
+
+    def start_pomodoro(self):
+        if self.pomo_running:
+            self.set_status("Pomodoro is already running.")
+            return
+        self.pomo_phase = "focus"
+        self.pomo_end = datetime.now() + timedelta(minutes=POMO_FOCUS_MINUTES)
+        self.pomo_running = True
+        self.update_pomodoro()
+        self.set_status("Pomodoro focus period started.")
+
+    def stop_pomodoro(self):
+        self.pomo_running = False
+        self.pomo_end = None
+        self.query_one("#pomo-status", Static).update(
+            "Pomodoro stopped. 25 min focus / 5 min break"
+        )
+        self.set_status("Pomodoro stopped.")
+
+    def update_pomodoro(self):
+        if not self.pomo_running or not self.pomo_end:
+            return
+
+        remaining = int((self.pomo_end - datetime.now()).total_seconds())
+        if remaining <= 0:
+            if self.pomo_phase == "focus":
+                self.pomo_phase = "break"
+                self.pomo_end = datetime.now() + timedelta(minutes=POMO_BREAK_MINUTES)
+                self.query_one("#pomo-status", Static).update(
+                    "✦ BREAK TIME ✦ 05:00 remaining"
+                )
+                self.set_status("Focus period complete. Time for a break!")
+            else:
+                self.pomo_phase = "focus"
+                self.pomo_end = datetime.now() + timedelta(minutes=POMO_FOCUS_MINUTES)
+                self.query_one("#pomo-status", Static).update(
+                    "✦ FOCUS TIME ✦ 25:00 remaining"
+                )
+                self.set_status("Break complete. New focus period started!")
+            return
+
+        mins, secs = divmod(remaining, 60)
+        phase_name = "FOCUS" if self.pomo_phase == "focus" else "BREAK"
+        self.query_one("#pomo-status", Static).update(
+            f"✦ {phase_name} TIME ✦ {mins:02d}:{secs:02d} remaining"
+        )
+
+    # ---------------- STATISTICS ----------------
+
+    def update_statistics(self):
+        with closing(connect_db()) as db:
+            rows = db.execute("""
+                SELECT subject, duration_seconds, start_at
+                FROM study_sessions_v2
+            """).fetchall()
+
+        total_seconds = sum(row[1] for row in rows)
+        total_sessions = len(rows)
+        today_seconds = self.get_today_seconds()
+
+        subjects = {}
+        for subject, duration, start_at in rows:
+            subjects[subject] = subjects.get(subject, 0) + duration
+
+        active = self.get_active_session()
+        if active:
+            subjects[active[1]] = (
+                subjects.get(active[1], 0) + self.get_elapsed(active)
+            )
+
+        lines = [
+            f"Total completed study time: {format_duration(total_seconds)}",
+            f"Today's study time: {format_duration(today_seconds)}",
+            f"Completed sessions: {total_sessions}",
+            "",
+            "TIME BY SUBJECT:"
+        ]
+
+        if subjects:
+            for subject, seconds in sorted(
+                subjects.items(), key=lambda item: item[1], reverse=True
+            ):
+                lines.append(f"{subject}: {format_duration(seconds)}")
+        else:
+            lines.append("No study sessions yet.")
+
+        self.query_one("#statistics", Static).update("\n".join(lines))
+
+    # ---------------- WEEKLY LINE CHART ----------------
+
+
+
+    def update_weekly(self):
+        today = date.today()
+        start_day = today - timedelta(days=6)
+
+        # Get completed study sessions
+        with closing(connect_db()) as db:
+            rows = db.execute("""
+                SELECT start_at, duration_seconds
+                FROM study_sessions_v2
+                WHERE substr(start_at, 1, 10) >= ?
+            """, (start_day.isoformat(),)).fetchall()
+
+        # Prepare daily totals
+        days = [
+            start_day + timedelta(days=i)
+            for i in range(7)
+        ]
+        daily = {day: 0 for day in days}
+
+        for start_at, seconds in rows:
+            try:
+                studied_day = datetime.fromisoformat(start_at).date()
+                if studied_day in daily:
+                    daily[studied_day] += seconds or 0
+            except (ValueError, TypeError):
+                continue
+
+        # Include active session
+        active = self.get_active_session()
+
+        if active:
+            try:
+                active_day = datetime.fromisoformat(active[2]).date()
+                if active_day in daily:
+                    daily[active_day] += self.get_elapsed(active)
+            except (ValueError, TypeError):
+                pass
+
+        values = [daily[day] for day in days]
+
+        # Calculate weekly average
+        average = round(sum(values) / 7)
+
+        # Color based on average
+        def get_bar_color(seconds):
+            if seconds < average:
+                return "#fb4934"  # Red
+            elif seconds == average:
+                return "#fabd2f"  # Yellow
+            else:
+                return "#b8bb26"  # Green
+
+        # Chart settings
+        chart_height = 8
+        bar_width = 3
+        gap = 2
+        slot_width = bar_width + gap
+
+        peak = max(values, default=0)
+        scale_max = max(3600, peak * 1.15)
+
+        bar_heights = [
+            0 if seconds <= 0 else max(
+                1, round((seconds / scale_max) * chart_height)
+            )
+            for seconds in values
+        ]
+
+        chart = Text()
+
+        chart.append(
+            "✦ WEEKLY STUDY BAR CHART ✦\n",
+            style="bold #fabd2f"
+        )
+        chart.append(
+            "   YOUR LAST 7 DAYS\n\n",
+            style="#928374"
+        )
+
+        # Values above bars
+        chart.append("     ", style="default")
+
+        for seconds in values:
+            label = f"{seconds // 3600}h"
+            if seconds < 3600:
+                label = f"{seconds // 60}m"
+
+            chart.append(
+                label.center(slot_width),
+                style=f"bold {get_bar_color(seconds)}"
+            )
+
+        chart.append("\n")
+
+        # Draw bars
+        for row in range(chart_height, 0, -1):
+            chart.append(
+                f"{scale_max * row / chart_height / 3600:4.1f} ",
+                style="#928374"
+            )
+            chart.append("│", style="#665c54")
+
+            for i, height in enumerate(bar_heights):
+                if height >= row:
+                    chart.append(
+                        "█" * bar_width,
+                        style=f"bold {get_bar_color(values[i])}"
+                    )
+                else:
+                    chart.append(" " * bar_width)
+
+                if i < 6:
+                    chart.append(" " * gap)
+
+            chart.append("\n")
+
+        # Bottom axis
+        chart.append("     └", style="#665c54")
+        chart.append("─" * (7 * bar_width + 6 * gap), style="#665c54")
+        chart.append("\n")
+
+        # Weekday labels
+        chart.append("     ", style="default")
+
+        for day in days:
+            chart.append(
+                day.strftime("%a").center(slot_width),
+                style="bold #ebdbb2"
+            )
+
+        chart.append("\n")
+
+        # Weekly summary
+        weekly_total = sum(daily.values())
+        today_seconds = daily.get(today, 0)
+        yesterday_seconds = daily.get(
+            today - timedelta(days=1), 0
+        )
+        difference = today_seconds - yesterday_seconds
+
+        chart.append(
+            "\n✦ WEEK SUMMARY ✦\n\n",
+            style="bold #fabd2f"
+        )
+
+        chart.append("WEEK TOTAL   ", style="bold #ebdbb2")
+        chart.append(
+            format_duration(weekly_total) + "\n",
+            style="bold #fabd2f"
+        )
+
+        chart.append("TODAY        ", style="bold #ebdbb2")
+        chart.append(
+            format_duration(today_seconds) + "\n",
+            style="bold #b8bb26"
+        )
+
+        chart.append("YESTERDAY    ", style="bold #ebdbb2")
+        chart.append(
+            format_duration(yesterday_seconds) + "\n",
+            style="#d5c4a1"
+        )
+
+        chart.append("DAILY CHANGE ", style="bold #ebdbb2")
+
+        if difference > 0:
+            chart.append(
+                "▲ " + format_duration(difference),
+                style="bold #b8bb26"
+            )
+        elif difference < 0:
+            chart.append(
+                "▼ " + format_duration(abs(difference)),
+                style="bold #fb4934"
+            )
+        else:
+            chart.append(
+                "● NO CHANGE",
+                style="bold #fabd2f"
+            )
+
+        self.query_one("#weekly", Static).update(chart)
+
+    
+    # ---------------- HISTORY SEARCH ----------------
+
+    def refresh_history(self):
+        history = self.query_one("#history", Vertical)
+        history.remove_children()
+
+        search = self.query_one("#search", Input).value.strip().lower()
+
+        with closing(connect_db()) as db:
+            rows = db.execute("""
+                SELECT * FROM study_sessions_v2
+                ORDER BY id DESC
+            """).fetchall()
+
+        filtered = []
+        for row in rows:
+            session_id, subject, start_at, end_at, duration = row
+            searchable = f"{subject} {start_at} {end_at} {session_id}".lower()
+            if not search or search in searchable:
+                filtered.append(row)
+
+        self.history_rows = [row[0] for row in filtered]
+
+        if not filtered:
+            message = (
+                "No matching sessions."
+                if search else
+                "✦ No study sessions yet. Start focusing! ✦"
+            )
+            history.mount(Static(message))
+            return
+
+        for row in filtered:
+            session_id, subject, start_at, end_at, duration = row
+            start = datetime.fromisoformat(start_at)
+            end = datetime.fromisoformat(end_at)
+
+            card = Vertical(
+                Static(f"✦  {subject}", classes="card-subject"),
+                Static(f"⏱  {format_duration(duration)}", classes="card-duration"),
+                Static(f"Date: {start.strftime('%Y-%m-%d')}", classes="card-details"),
+                Static(
+                    f"Time: {start.strftime('%H:%M')} - {end.strftime('%H:%M')}",
+                    classes="card-details"
+                ),
+                Static(f"SESSION ID: {session_id}", classes="card-id"),
+                classes="history-card"
+            )
+            history.mount(card)
+
+    # ---------------- DELETE WITH CONFIRMATION ----------------
+
+    def delete_selected(self):
+        value = self.query_one("#delete_id", Input).value.strip()
+        try:
+            session_id = int(value)
+        except ValueError:
+            self.set_status("Enter a valid session ID.")
+            return
+
+        if session_id not in self.history_rows:
+            self.set_status("Session ID not found in the current history results.")
+            return
+
+        self.push_screen(
+            ConfirmDeleteScreen(session_id),
+            lambda confirmed: self.complete_delete(session_id, confirmed)
+        )
+
+    def complete_delete(self, session_id, confirmed):
+        if not confirmed:
+            self.set_status("Deletion cancelled.")
+            return
+
+        with closing(connect_db()) as db:
+            db.execute(
+                "DELETE FROM study_sessions_v2 WHERE id = ?",
+                (session_id,)
+            )
+            db.commit()
+
+        self.query_one("#delete_id", Input).value = ""
+        self.refresh_history()
+        self.update_all()
+        self.set_status(f"Session #{session_id} deleted.")
+
+    # ---------------- BUTTONS / EVENTS ----------------
+
+    def on_button_pressed(self, event):
+        button_id = event.button.id
+
+        if button_id == "start":
+            self.start_study()
+        elif button_id == "pause":
+            self.pause_resume_study()
+        elif button_id == "finish":
+            self.finish_study()
+        elif button_id == "save-goal":
+            self.save_goal()
+        elif button_id == "pomo-start":
+            self.start_pomodoro()
+        elif button_id == "pomo-stop":
+            self.stop_pomodoro()
+        elif button_id == "delete":
+            self.delete_selected()
+
+    def on_input_changed(self, event):
+        if event.input.id == "search":
+            self.refresh_history()
+
+    def timer_tick(self):
+        self.update_timer_display()
+        self.update_goal()
+        self.update_statistics()
+        self.update_weekly()
+        self.update_pomodoro()
+
+
+# ---------------- RUN ----------------
+
+if __name__ == "__main__":
+    initialize_database()
+    StudyTracker().run()
