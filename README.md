@@ -23,8 +23,39 @@ A beautiful terminal-based study tracker built with Python, Textual, and SQLite.
 - SQLite
 
 ## 🚀 Installation
-
-### 1. Clone the repository
-
+ 
+Clone the repository:
+ 
 ```bash
 git clone https://github.com/AhmadRezaYaqoubi/Gruvbox-Study-Tracker.git
+```
+ 
+Open the project folder:
+ 
+```bash
+cd Gruvbox-Study-Tracker
+```
+ 
+Install dependencies:
+ 
+```bash
+pip install -r requirements.txt
+```
+ 
+Run the application:
+ 
+```bash
+python study.py
+```
+ 
+## ⚙️ Default Settings
+ 
+- Daily goal: 180 minutes
+- Focus time: 25 minutes
+- Break time: 5 minutes
+
+ 
+## 💾 Database
+ 
+The application automatically creates a local SQLite database named `study_planner.db`.
+ 
