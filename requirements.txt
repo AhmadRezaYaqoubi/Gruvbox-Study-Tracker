@@ -1,2 +1,4 @@
 textual
 rich
+matplotlib
+jdatetime
