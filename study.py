@@ -10,6 +10,8 @@ from textual.containers import Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Header, Footer, Static, Input, Button
 from rich.text import Text
+from rich.table import Table
+from rich.console import Group
 
 DB_PATH = Path(__file__).with_name("study_planner.db")
 
@@ -345,6 +347,33 @@ class StudyTracker(App):
         height: auto;
         width: 100%;
     }
+
+
+    #statistics {
+        background: #32302f;
+        border: round #d79921;
+        padding: 2;
+        margin: 1 0 2 0;
+        height: auto;
+        min-height: 18;
+        width: 100%;
+        color: #ebdbb2;
+    }
+
+    #statistics:focus {
+        border: round #fabd2f;
+    }
+
+    #statistics {
+        background: #32302f;
+        border: round #d79921;
+        padding: 1 2;
+        margin: 1 0 2 0;
+        height: auto;
+        width: 100%;
+        color: #ebdbb2;
+    }
+
 
     #streak-panel {
         width: 100%;
@@ -850,46 +879,262 @@ class StudyTracker(App):
             f"✦ {phase_name} TIME ✦ {mins:02d}:{secs:02d} remaining"
         )
 
+
+    # ---------------- STATISTICS ----------------
+
+
     # ---------------- STATISTICS ----------------
 
     def update_statistics(self):
         with closing(connect_db()) as db:
             rows = db.execute("""
-                SELECT subject, duration_seconds, start_at
+                SELECT subject, duration_seconds
                 FROM study_sessions_v2
             """).fetchall()
 
-        total_seconds = sum(row[1] for row in rows)
-        total_sessions = len(rows)
-        today_seconds = self.get_today_seconds()
+        # Normalize subject names
+        aliases = {
+            "physicse": "Physics",
+        }
 
         subjects = {}
-        for subject, duration, start_at in rows:
-            subjects[subject] = subjects.get(subject, 0) + duration
 
+        for subject, duration in rows:
+            name = subject.strip()
+            name = aliases.get(name.casefold(), name)
+            key = name.casefold()
+
+            if key not in subjects:
+                subjects[key] = {
+                    "name": name,
+                    "seconds": 0
+                }
+
+            subjects[key]["seconds"] += duration or 0
+
+        # Include active session
         active = self.get_active_session()
-        if active:
-            subjects[active[1]] = (
-                subjects.get(active[1], 0) + self.get_elapsed(active)
-            )
+        active_seconds = 0
 
-        lines = [
-            f"Total completed study time: {format_duration(total_seconds)}",
-            f"Today's study time: {format_duration(today_seconds)}",
-            f"Completed sessions: {total_sessions}",
-            "",
-            "TIME BY SUBJECT:"
+        if active:
+            active_seconds = self.get_elapsed(active)
+
+            name = active[1].strip()
+            name = aliases.get(name.casefold(), name)
+            key = name.casefold()
+
+            if key not in subjects:
+                subjects[key] = {
+                    "name": name,
+                    "seconds": 0
+                }
+
+            subjects[key]["seconds"] += active_seconds
+
+        # Sort subjects by study time
+        sorted_subjects = sorted(
+            subjects.values(),
+            key=lambda x: x["seconds"],
+            reverse=True
+        )
+
+        total = sum(
+            item["seconds"] for item in sorted_subjects
+        )
+
+        today = self.get_today_seconds()
+        sessions = len(rows)
+
+        def short_time(seconds):
+            hours, remainder = divmod(int(seconds), 3600)
+            minutes = remainder // 60
+
+            if hours:
+                return f"{hours}h {minutes:02d}m"
+
+            return f"{minutes}m"
+
+        # ---------------- SUMMARY CARDS ----------------
+
+        summary = Table.grid(
+            expand=True,
+            padding=(1, 2)
+        )
+
+        summary.add_column(ratio=1)
+        summary.add_column(ratio=1)
+
+        top = (
+            sorted_subjects[0]["name"]
+            if sorted_subjects else "N/A"
+        )
+
+        top_percent = (
+            sorted_subjects[0]["seconds"] / total * 100
+            if total else 0
+        )
+
+        def stat_cell(label, value, color):
+            cell = Text()
+            cell.append(label + "\n", style="#a89984")
+            cell.append(value, style=f"bold {color}")
+            return cell
+
+        summary.add_row(
+            stat_cell(
+                "TOTAL STUDY TIME",
+                short_time(total),
+                "#fabd2f"
+            ),
+            stat_cell(
+                "TODAY'S STUDY TIME",
+                short_time(today),
+                "#b8bb26"
+            )
+        )
+
+        summary.add_row(
+            stat_cell(
+                "COMPLETED SESSIONS",
+                str(sessions),
+                "#83a598"
+            ),
+            stat_cell(
+                "TOP SUBJECT",
+                f"{top} ({top_percent:.1f}%)",
+                "#fe8019"
+            )
+        )
+
+        # ---------------- SUBJECT TABLE ----------------
+
+        table = Table(
+            expand=True,
+            show_header=True,
+            box=None,
+            padding=(0, 1),
+            header_style="bold #fabd2f",
+            show_edge=False
+        )
+
+        table.add_column("SUBJECT", ratio=2)
+        table.add_column("TIME", justify="right")
+        table.add_column("SHARE", justify="right")
+        table.add_column("PROGRESS", ratio=2)
+
+        colors = [
+            "#fabd2f",
+            "#83a598",
+            "#d79921",
+            "#b8bb26"
         ]
 
-        if subjects:
-            for subject, seconds in sorted(
-                subjects.items(), key=lambda item: item[1], reverse=True
-            ):
-                lines.append(f"{subject}: {format_duration(seconds)}")
-        else:
-            lines.append("No study sessions yet.")
+        max_seconds = max(
+            (item["seconds"] for item in sorted_subjects),
+            default=1
+        )
 
-        self.query_one("#statistics", Static).update("\n".join(lines))
+        for index, item in enumerate(sorted_subjects):
+            name = item["name"]
+            seconds = item["seconds"]
+
+            percent = (
+                seconds / total * 100
+                if total else 0
+            )
+
+            # Scale bars relative to the top subject.
+            bar_width = 16
+            filled = round(
+                bar_width * seconds / max_seconds
+            )
+
+            bar = Text()
+            bar.append(
+                "━" * filled,
+                style=f"bold {colors[index % len(colors)]}"
+            )
+            bar.append(
+                "─" * (bar_width - filled),
+                style="#665c54"
+            )
+
+            table.add_row(
+                Text(
+                    f"{index + 1:02d}  {name}",
+                    style="bold #ebdbb2"
+                ),
+                Text(
+                    short_time(seconds),
+                    style="bold #fabd2f"
+                ),
+                Text(
+                    f"{percent:.1f}%",
+                    style="#a89984"
+                ),
+                bar
+            )
+
+        if not sorted_subjects:
+            table.add_row(
+                "No study sessions yet",
+                "-",
+                "-",
+                "-"
+            )
+
+        # ---------------- FINAL DASHBOARD ----------------
+
+        header = Text(
+            "◈ STUDY ANALYTICS",
+            style="bold #fabd2f"
+        )
+
+        subject_title = Text(
+            "◈ SUBJECT BREAKDOWN",
+            style="bold #fabd2f"
+        )
+
+        footer = Text(
+            f"{len(sorted_subjects)} SUBJECTS  •  "
+            f"{'SESSION ACTIVE' if active else 'READY'}",
+            style="#928374"
+        )
+
+        content = [
+            header,
+            Text(""),
+            summary,
+            Text(""),
+            subject_title,
+            table,
+            Text("")
+        ]
+
+        if active:
+            status = Text()
+            status.append("● ", style="bold #b8bb26")
+            status.append(
+                "CURRENTLY STUDYING  ",
+                style="#a89984"
+            )
+            status.append(
+                active[1],
+                style="bold #ebdbb2"
+            )
+            status.append(
+                f"  {short_time(active_seconds)}",
+                style="bold #fabd2f"
+            )
+
+            content.append(status)
+
+        content.append(footer)
+
+        self.query_one("#statistics", Static).update(
+            Group(*content)
+        )
+
 
     # ---------------- WEEKLY CHART ----------------
 
