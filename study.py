@@ -3,6 +3,8 @@ from pathlib import Path
 from datetime import datetime, date, timedelta
 from contextlib import closing
 
+import jdatetime
+from textual.containers import Center
 from textual.app import App, ComposeResult
 from textual.containers import Vertical
 from textual.screen import ModalScreen
@@ -54,6 +56,15 @@ def initialize_database():
             INSERT OR IGNORE INTO app_settings (key, value)
             VALUES ('daily_goal_minutes', ?)
         """, (str(DEFAULT_GOAL_MINUTES),))
+
+        # Exam dates are stored as Gregorian ISO dates.
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS exams (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                subject TEXT NOT NULL,
+                exam_date TEXT NOT NULL
+            )
+        """)
         db.commit()
 
 
@@ -70,6 +81,37 @@ def format_duration(seconds):
 def make_bar(percent, width=24):
     filled = max(0, min(width, int(width * percent / 100)))
     return "[" + "█" * filled + "░" * (width - filled) + f"] {percent:.0f}%"
+
+
+def convert_exam_date(value):
+    """
+    Accept YYYY-MM-DD in either calendar:
+      - Solar Hijri years 1300-1499
+      - Gregorian years 1600-2500
+    Return a Gregorian date, or None when invalid.
+    """
+    try:
+        parts = value.strip().split("-")
+        if len(parts) != 3:
+            return None
+
+        year, month, day = map(int, parts)
+
+        if 1300 <= year <= 1499:
+            return jdatetime.date(year, month, day).togregorian()
+
+        if 1600 <= year <= 2500:
+            return date(year, month, day)
+
+        return None
+    except (ValueError, TypeError):
+        return None
+
+
+def format_solar_hijri(gregorian_date):
+    return jdatetime.date.fromgregorian(
+        date=gregorian_date
+    ).strftime("%Y-%m-%d")
 
 
 BIG_DIGITS = {
@@ -141,58 +183,33 @@ class ConfirmDeleteScreen(ModalScreen[bool]):
         self.dismiss(event.button.id == "yes-delete")
 
 
+# ---------------- EXAM DELETE CONFIRMATION ----------------
+
+class ConfirmDeleteExamScreen(ModalScreen[bool]):
+    CSS = ConfirmDeleteScreen.CSS
+
+    def __init__(self, exam_id):
+        super().__init__()
+        self.exam_id = exam_id
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="confirm-box"):
+            yield Static(
+                f"Delete exam #{self.exam_id}?\nThis action cannot be undone.",
+                id="confirm-message"
+            )
+            yield Button("YES, DELETE", id="yes-delete-exam", variant="error")
+            yield Button("CANCEL", id="cancel-delete-exam")
+
+    def on_button_pressed(self, event):
+        self.dismiss(event.button.id == "yes-delete-exam")
+
+
 # ---------------- APPLICATION ----------------
 
 class StudyTracker(App):
 
     CSS = """
-    #start {
-        background: #689d6a;
-        color: #282828;
-        text-style: bold;
-    }
-
-
-    /* Daily Goal - Purple */
-    #save-goal {
-        background: #d79921;
-        color: #282828;
-        border: round #fabd2f;
-        text-style: bold;
-    }
-
-    #save-goal:hover {
-        background: #fabd2f;
-        color: #282828;
-    }
-    /* Start Pomodoro - Blue */
-    #pomo-start {
-        background: #458588;
-        color: #fbf1c7;
-        border: round #83a598;
-        text-style: bold;
-    }
-
-    #pomo-start:hover {
-        background: #83a598;
-        color: #282828;
-    }
-
-    /* Stop Pomodoro - Red */
-    #pomo-stop {
-        background: #cc241d;
-        color: #fbf1c7;
-        border: round #fb4934;
-        text-style: bold;
-    }
-
-    #pomo-stop:hover {
-        background: #fb4934;
-        color: #282828;
-    }
-
-
-
     Screen {
         background: #282828;
         color: #ebdbb2;
@@ -243,28 +260,53 @@ class StudyTracker(App):
         background: #665c54;
     }
 
-    #action-buttons {
-        width: 100%;
-        height: auto;
-        margin-bottom: 1;
-    }
-
-    #start {
+    #start, #add-exam {
         background: #689d6a;
         color: #282828;
         text-style: bold;
     }
 
-    #pause {
+    #pause, #save-goal {
         background: #d79921;
         color: #282828;
         text-style: bold;
     }
 
-    #finish, #delete {
+    #finish, #delete, #delete-exam {
         background: #cc241d;
         color: #fbf1c7;
         text-style: bold;
+    }
+
+    #pomo-start {
+        background: #458588;
+        color: #fbf1c7;
+        border: round #83a598;
+        text-style: bold;
+    }
+
+    #pomo-stop {
+        background: #cc241d;
+        color: #fbf1c7;
+        border: round #fb4934;
+        text-style: bold;
+    }
+
+    /* Keep the study controls in normal document flow on narrow/mobile screens. */
+    #action-buttons {
+        layout: vertical;
+        width: 100%;
+        height: auto;
+        min-height: 11;
+        margin: 0 0 1 0;
+        padding: 0;
+    }
+
+    #action-buttons > Button {
+        width: 100%;
+        height: 3;
+        min-height: 3;
+        margin: 0 0 1 0;
     }
 
     #timer-panel {
@@ -295,13 +337,73 @@ class StudyTracker(App):
         width: 100%;
     }
 
-    #statistics, #weekly, #goal-panel, .history-card {
+    #statistics, #weekly, #goal-panel, #exam-list, .history-card {
         color: #ebdbb2;
         border: round #665c54;
         background: #3c3836;
         padding: 1 2;
         height: auto;
         width: 100%;
+    }
+
+    #streak-panel {
+        width: 100%;
+        text-align: center;
+        color: #fabd2f;
+        text-style: bold;
+    }
+
+    #goal-panel {
+        background: #32302f;
+        border: round #d79921;
+        padding: 2;
+        margin: 1 0 2 0;
+        min-height: 9;
+        text-style: bold;
+    }
+
+    #weekly {
+        background: #32302f;
+        border: round #d79921;
+        padding: 2;
+        margin: 1 0 2 0;
+        min-height: 15;
+    }
+
+    #exam-list {
+        background: #1d2021;
+        border: round #d79921;
+        padding: 1 2;
+        margin: 1 0 2 0;
+        min-height: 10;
+        color: #ebdbb2;
+        width: 100%;
+    }
+
+    #exam-help {
+        color: #a89984;
+        padding: 0 1 1 1;
+        height: auto;
+    }
+
+    #exam-name, #exam-date, #delete_exam_id {
+        border: round #b57614;
+    }
+
+    #add-exam {
+        background: #8ec07c;
+        color: #1d2021;
+        border: round #b8bb26;
+        text-style: bold;
+        height: 3;
+        margin-top: 1;
+        margin-bottom: 2;
+    }
+
+    #delete-exam {
+        margin-top: 0;
+        height: 3;
+        border: round #fb4934;
     }
 
     #history {
@@ -342,53 +444,18 @@ class StudyTracker(App):
         width: 100%;
     }
 
-
-    /* BEAUTIFUL DAILY GOAL PANEL */
-    #goal-panel {
-        background: #32302f;
-        color: #ebdbb2;
-        border: round #d79921;
-        padding: 2;
-        margin: 1 0 2 0;
-        height: auto;
-        min-height: 9;
-        width: 100%;
-        text-style: bold;
-    }
-
     #goal-input {
-        background: #3c3836;
         color: #fabd2f;
-        border: round #d79921;
         padding: 0 1;
-        margin-bottom: 1;
     }
-
-    #goal-input:focus {
-        border: round #fabd2f;
-        background: #504945;
-    }
-
-
-
-    #weekly {
-        background: #32302f;
-        color: #ebdbb2;
-        border: round #d79921;
-        padding: 2;
-        margin: 1 0 2 0;
-        height: auto;
-        min-height: 15;
-        width: 100%;
-    }
-
     """
 
     def compose(self) -> ComposeResult:
         yield Header()
 
         with Vertical(id="main"):
-            yield Static("✦ GRUVBOX STUDY TRACKER ✦", id="title")
+            # yield Static("✦ GRUVBOX STUDY TRACKER ✦", id="title")
+            yield Static("Loading streak...", id="streak-panel")
 
             yield Static("START A STUDY SESSION", classes="section-title")
             yield Input(
@@ -408,7 +475,10 @@ class StudyTracker(App):
 
             yield Static("✦ DAILY GOAL ✦", classes="section-title")
             yield Static("Loading goal...", id="goal-panel")
-            yield Input(placeholder="Daily goal in minutes (e.g. 180)", id="goal-input")
+            yield Input(
+                placeholder="Daily goal in minutes (e.g. 180)",
+                id="goal-input"
+            )
             yield Button("SAVE DAILY GOAL", id="save-goal")
 
             yield Static("✦ POMODORO TIMER ✦", classes="section-title")
@@ -422,31 +492,68 @@ class StudyTracker(App):
             yield Static("✦ WEEKLY STUDY PROGRESS ✦", classes="section-title")
             yield Static("Loading chart...", id="weekly")
 
+            # ---------------- EXAM COUNTDOWN UI ----------------
+            yield Static("✦ EXAM COUNTDOWN ✦", classes="section-title")
+            yield Input(
+                placeholder="Exam name (e.g. Mathematics)",
+                id="exam-name"
+            )
+            yield Input(
+                placeholder="Exam date (YYYY-MM-DD, Gregorian or Solar Hijri)",
+                id="exam-date"
+            )
+            yield Static(
+                "Enter a future date: 2027-01-15 (Gregorian) or 1405-10-25 (Solar Hijri). Past dates are not accepted.",
+                id="exam-help"
+            )
+            yield Button("ADD EXAM", id="add-exam")
+            yield Static("Loading exams...", id="exam-list")
+            yield Input(
+                placeholder="Enter exam ID to delete",
+                id="delete_exam_id"
+            )
+            yield Button("DELETE SELECTED EXAM", id="delete-exam")
+
             yield Static("✦ MY STUDY HISTORY ✦", classes="section-title")
-            yield Input(placeholder="Search by subject or date (YYYY-MM-DD)", id="search")
+            yield Input(
+                placeholder="Search by subject or date (YYYY-MM-DD)",
+                id="search"
+            )
             yield Vertical(id="history")
 
-            yield Input(placeholder="Enter session ID to delete", id="delete_id")
+            yield Input(
+                placeholder="Enter session ID to delete",
+                id="delete_id"
+            )
             yield Button("DELETE SELECTED SESSION", id="delete", variant="error")
 
-            yield Static("Ready. Have a productive day!", id="status")
+            # Status feedback is shown through Textual's native notification system.
 
         yield Footer()
 
-
     def on_mount(self):
         self.history_rows = []
+        self.exam_rows = []
         self.pomo_running = False
         self.pomo_phase = "focus"
         self.pomo_end = None
+        self.last_exam_update = date.today()
+
         self.refresh_history()
+        self.refresh_exams()
         self.update_all()
         self.set_interval(1, self.timer_tick)
 
     # ---------------- GENERAL HELPERS ----------------
 
     def set_status(self, message):
-        self.query_one("#status", Static).update(message)
+        """Show feedback using Textual's built-in notification/toast system."""
+        self.notify(
+            message,
+            title="Gruvbox Study Tracker",
+            severity="information",
+            timeout=4
+        )
 
     def get_goal_minutes(self):
         with closing(connect_db()) as db:
@@ -487,11 +594,59 @@ class StudyTracker(App):
             total += self.get_elapsed(active)
         return total
 
+    def get_study_streak(self):
+        with closing(connect_db()) as db:
+            rows = db.execute("""
+                SELECT DISTINCT substr(start_at, 1, 10)
+                FROM study_sessions_v2
+            """).fetchall()
+
+        study_days = set()
+
+        for (day_text,) in rows:
+            try:
+                study_days.add(date.fromisoformat(day_text))
+            except (ValueError, TypeError):
+                continue
+
+        active = self.get_active_session()
+
+        if active:
+            try:
+                study_days.add(
+                    datetime.fromisoformat(active[2]).date()
+                )
+            except (ValueError, TypeError):
+                pass
+
+        today = date.today()
+
+        current_day = (
+            today if today in study_days
+            else today - timedelta(days=1)
+        )
+
+        streak = 0
+
+        while current_day in study_days:
+            streak += 1
+            current_day -= timedelta(days=1)
+
+        return streak
+
+
+    def update_streak(self):
+        streak = self.get_study_streak()
+
+        self.query_one("#streak-panel", Static).update(
+            f"🔥  CURRENT STREAK: {streak} DAYS  🔥"
+        )
     def update_all(self):
         self.update_timer_display()
         self.update_goal()
         self.update_statistics()
         self.update_weekly()
+        self.update_streak()
 
     # ---------------- STUDY TIMER ----------------
 
@@ -555,9 +710,8 @@ class StudyTracker(App):
                 """, (elapsed,))
                 self.set_status("Study timer paused.")
             else:
-                new_start = (
-                    datetime.now() - timedelta(seconds=elapsed)
-                ).isoformat(timespec="seconds")
+                new_start = datetime.now().isoformat(timespec="seconds")
+
                 db.execute("""
                     UPDATE active_session_v2
                     SET start_at = ?, paused = 0
@@ -596,7 +750,6 @@ class StudyTracker(App):
 
     # ---------------- DAILY GOAL ----------------
 
-
     def update_goal(self):
         goal_minutes = self.get_goal_minutes()
         studied = self.get_today_seconds()
@@ -608,15 +761,12 @@ class StudyTracker(App):
 
         panel = Text()
         panel.append("✦ DAILY PROGRESS ✦\n\n", style="bold #fabd2f")
-
         panel.append("Studied: ", style="#ebdbb2")
         panel.append(format_duration(studied), style="bold #fabd2f")
         panel.append(f" / {goal_minutes} minutes\n\n", style="#ebdbb2")
-
         panel.append("▰" * filled, style="bold #fabd2f")
         panel.append("▱" * (32 - filled), style="#665c54")
         panel.append(f"  {percent:.0f}%\n\n", style="bold #fabd2f")
-
         panel.append("Remaining: ", style="#ebdbb2")
         panel.append(format_duration(remaining), style="bold #d79921")
 
@@ -628,8 +778,6 @@ class StudyTracker(App):
             panel.append("\n\n✦ KEEP GOING! YOU'RE ON TRACK! ✦", style="bold #fabd2f")
 
         self.query_one("#goal-panel", Static).update(panel)
-
-
 
     def save_goal(self):
         value = self.query_one("#goal-input", Input).value.strip()
@@ -743,15 +891,12 @@ class StudyTracker(App):
 
         self.query_one("#statistics", Static).update("\n".join(lines))
 
-    # ---------------- WEEKLY LINE CHART ----------------
-
-
+    # ---------------- WEEKLY CHART ----------------
 
     def update_weekly(self):
         today = date.today()
         start_day = today - timedelta(days=6)
 
-        # Get completed study sessions
         with closing(connect_db()) as db:
             rows = db.execute("""
                 SELECT start_at, duration_seconds
@@ -759,11 +904,7 @@ class StudyTracker(App):
                 WHERE substr(start_at, 1, 10) >= ?
             """, (start_day.isoformat(),)).fetchall()
 
-        # Prepare daily totals
-        days = [
-            start_day + timedelta(days=i)
-            for i in range(7)
-        ]
+        days = [start_day + timedelta(days=i) for i in range(7)]
         daily = {day: 0 for day in days}
 
         for start_at, seconds in rows:
@@ -774,9 +915,7 @@ class StudyTracker(App):
             except (ValueError, TypeError):
                 continue
 
-        # Include active session
         active = self.get_active_session()
-
         if active:
             try:
                 active_day = datetime.fromisoformat(active[2]).date()
@@ -786,25 +925,19 @@ class StudyTracker(App):
                 pass
 
         values = [daily[day] for day in days]
-
-        # Calculate weekly average
         average = round(sum(values) / 7)
 
-        # Color based on average
         def get_bar_color(seconds):
             if seconds < average:
-                return "#fb4934"  # Red
-            elif seconds == average:
-                return "#fabd2f"  # Yellow
-            else:
-                return "#b8bb26"  # Green
+                return "#fb4934"
+            if seconds == average:
+                return "#fabd2f"
+            return "#b8bb26"
 
-        # Chart settings
         chart_height = 8
         bar_width = 3
         gap = 2
         slot_width = bar_width + gap
-
         peak = max(values, default=0)
         scale_max = max(3600, peak * 1.15)
 
@@ -816,24 +949,14 @@ class StudyTracker(App):
         ]
 
         chart = Text()
-
-        chart.append(
-            "✦ WEEKLY STUDY BAR CHART ✦\n",
-            style="bold #fabd2f"
-        )
-        chart.append(
-            "   YOUR LAST 7 DAYS\n\n",
-            style="#928374"
-        )
-
-        # Values above bars
+        chart.append("✦ WEEKLY STUDY BAR CHART ✦\n", style="bold #fabd2f")
+        chart.append("   YOUR LAST 7 DAYS\n\n", style="#928374")
         chart.append("     ", style="default")
 
         for seconds in values:
             label = f"{seconds // 3600}h"
             if seconds < 3600:
                 label = f"{seconds // 60}m"
-
             chart.append(
                 label.center(slot_width),
                 style=f"bold {get_bar_color(seconds)}"
@@ -841,7 +964,6 @@ class StudyTracker(App):
 
         chart.append("\n")
 
-        # Draw bars
         for row in range(chart_height, 0, -1):
             chart.append(
                 f"{scale_max * row / chart_height / 3600:4.1f} ",
@@ -857,80 +979,170 @@ class StudyTracker(App):
                     )
                 else:
                     chart.append(" " * bar_width)
-
                 if i < 6:
                     chart.append(" " * gap)
-
             chart.append("\n")
 
-        # Bottom axis
         chart.append("     └", style="#665c54")
         chart.append("─" * (7 * bar_width + 6 * gap), style="#665c54")
-        chart.append("\n")
-
-        # Weekday labels
-        chart.append("     ", style="default")
+        chart.append("\n     ", style="default")
 
         for day in days:
-            chart.append(
-                day.strftime("%a").center(slot_width),
-                style="bold #ebdbb2"
-            )
+            chart.append(day.strftime("%a").center(slot_width), style="bold #ebdbb2")
 
         chart.append("\n")
-
-        # Weekly summary
         weekly_total = sum(daily.values())
         today_seconds = daily.get(today, 0)
-        yesterday_seconds = daily.get(
-            today - timedelta(days=1), 0
-        )
+        yesterday_seconds = daily.get(today - timedelta(days=1), 0)
         difference = today_seconds - yesterday_seconds
 
-        chart.append(
-            "\n✦ WEEK SUMMARY ✦\n\n",
-            style="bold #fabd2f"
-        )
-
+        chart.append("\n✦ WEEK SUMMARY ✦\n\n", style="bold #fabd2f")
         chart.append("WEEK TOTAL   ", style="bold #ebdbb2")
-        chart.append(
-            format_duration(weekly_total) + "\n",
-            style="bold #fabd2f"
-        )
-
+        chart.append(format_duration(weekly_total) + "\n", style="bold #fabd2f")
         chart.append("TODAY        ", style="bold #ebdbb2")
-        chart.append(
-            format_duration(today_seconds) + "\n",
-            style="bold #b8bb26"
-        )
-
+        chart.append(format_duration(today_seconds) + "\n", style="bold #b8bb26")
         chart.append("YESTERDAY    ", style="bold #ebdbb2")
-        chart.append(
-            format_duration(yesterday_seconds) + "\n",
-            style="#d5c4a1"
-        )
-
+        chart.append(format_duration(yesterday_seconds) + "\n", style="#d5c4a1")
         chart.append("DAILY CHANGE ", style="bold #ebdbb2")
 
         if difference > 0:
-            chart.append(
-                "▲ " + format_duration(difference),
-                style="bold #b8bb26"
-            )
+            chart.append("▲ " + format_duration(difference), style="bold #b8bb26")
         elif difference < 0:
-            chart.append(
-                "▼ " + format_duration(abs(difference)),
-                style="bold #fb4934"
-            )
+            chart.append("▼ " + format_duration(abs(difference)), style="bold #fb4934")
         else:
-            chart.append(
-                "● NO CHANGE",
-                style="bold #fabd2f"
-            )
+            chart.append("● NO CHANGE", style="bold #fabd2f")
 
         self.query_one("#weekly", Static).update(chart)
 
-    
+    # ---------------- EXAM COUNTDOWN ----------------
+
+    def add_exam(self):
+        name = self.query_one("#exam-name", Input).value.strip()
+        raw_date = self.query_one("#exam-date", Input).value.strip()
+
+        if not name:
+            self.set_status("Please enter an exam name.")
+            return
+
+        exam_day = convert_exam_date(raw_date)
+        if exam_day is None:
+            self.set_status(
+                "Invalid date. Use YYYY-MM-DD in Gregorian or Solar Hijri format."
+            )
+            return
+
+        # Reject dates before today in either calendar (conversion is Gregorian).
+        if exam_day < date.today():
+            self.set_status("Past exam dates are not allowed. Please choose today or a future date.")
+            return
+
+        with closing(connect_db()) as db:
+            db.execute(
+                "INSERT INTO exams (subject, exam_date) VALUES (?, ?)",
+                (name, exam_day.isoformat())
+            )
+            db.commit()
+
+        self.query_one("#exam-name", Input).value = ""
+        self.query_one("#exam-date", Input).value = ""
+        self.refresh_exams()
+        self.set_status(f"Exam added successfully: {name}")
+
+    def refresh_exams(self):
+        # Automatically remove exams whose calendar date has fully passed.
+        today = date.today()
+        with closing(connect_db()) as db:
+            db.execute("DELETE FROM exams WHERE exam_date < ?", (today.isoformat(),))
+            exams = db.execute("""
+                SELECT id, subject, exam_date
+                FROM exams
+                ORDER BY exam_date ASC, id ASC
+            """).fetchall()
+            db.commit()
+
+        self.exam_rows = [row[0] for row in exams]
+
+        panel = Text()
+        panel.append("✦  UPCOMING EXAMS  ✦\n", style="bold #fabd2f")
+        panel.append("Your next milestones\n\n", style="italic #a89984")
+
+        if not exams:
+            panel.append("✧  No upcoming exams. Add one above!  ✧", style="#a89984")
+        else:
+            now = datetime.now()
+            for index, (exam_id, subject, stored_date) in enumerate(exams):
+                exam_day = date.fromisoformat(stored_date)
+                days_left = (exam_day - today).days
+
+                panel.append(f"✦  {subject}  ", style="bold #fabd2f")
+                panel.append(f"[ID: {exam_id}]\n", style="#a89984")
+                panel.append("    Gregorian   ", style="#a89984")
+                panel.append(f"{exam_day:%Y-%m-%d}\n", style="bold #ebdbb2")
+                panel.append("    Solar Hijri ", style="#a89984")
+                panel.append(f"{format_solar_hijri(exam_day)}\n", style="bold #ebdbb2")
+
+                exam_midnight = datetime.combine(exam_day, datetime.min.time())
+                countdown_start = datetime.combine(
+                    exam_day - timedelta(days=2),
+                    datetime.min.time()
+                )
+
+                if days_left == 0:
+                    panel.append("    ✦  EXAM DAY — GOOD LUCK!  ✦\n", style="bold #b8bb26")
+                elif now >= countdown_start:
+                    remaining = max(0, int((exam_midnight - now).total_seconds()))
+                    hours, remainder = divmod(remaining, 3600)
+                    minutes, seconds = divmod(remainder, 60)
+                    panel.append("    ✦  48-HOUR COUNTDOWN  ✦\n", style="bold #fe8019")
+                    panel.append("    ", style="#a89984")
+                    panel.append(
+                        f"{hours:02d}:{minutes:02d}:{seconds:02d}\n",
+                        style="bold #fabd2f"
+                    )
+                    panel.append("    Hours : Minutes : Seconds\n", style="italic #a89984")
+                else:
+                    panel.append("    ", style="#a89984")
+                    panel.append(f"{days_left} DAYS LEFT\n", style="bold #b8bb26")
+                    panel.append(
+                        "    48-hour countdown starts at 00:00, two days before the exam.\n",
+                        style="italic #a89984"
+                    )
+
+                if index < len(exams) - 1:
+                    panel.append("    " + "─" * 38 + "\n", style="#665c54")
+
+        self.query_one("#exam-list", Static).update(panel)
+
+    def delete_selected_exam(self):
+        value = self.query_one("#delete_exam_id", Input).value.strip()
+        try:
+            exam_id = int(value)
+        except ValueError:
+            self.set_status("Enter a valid exam ID.")
+            return
+
+        if exam_id not in self.exam_rows:
+            self.set_status("Exam ID not found in the upcoming exams list.")
+            return
+
+        self.push_screen(
+            ConfirmDeleteExamScreen(exam_id),
+            lambda confirmed: self.complete_delete_exam(exam_id, confirmed)
+        )
+
+    def complete_delete_exam(self, exam_id, confirmed):
+        if not confirmed:
+            self.set_status("Exam deletion cancelled.")
+            return
+
+        with closing(connect_db()) as db:
+            db.execute("DELETE FROM exams WHERE id = ?", (exam_id,))
+            db.commit()
+
+        self.query_one("#delete_exam_id", Input).value = ""
+        self.refresh_exams()
+        self.set_status(f"Exam #{exam_id} deleted.")
+
     # ---------------- HISTORY SEARCH ----------------
 
     def refresh_history(self):
@@ -981,7 +1193,7 @@ class StudyTracker(App):
             )
             history.mount(card)
 
-    # ---------------- DELETE WITH CONFIRMATION ----------------
+    # ---------------- DELETE STUDY SESSION ----------------
 
     def delete_selected(self):
         value = self.query_one("#delete_id", Input).value.strip()
@@ -1036,6 +1248,10 @@ class StudyTracker(App):
             self.stop_pomodoro()
         elif button_id == "delete":
             self.delete_selected()
+        elif button_id == "add-exam":
+            self.add_exam()
+        elif button_id == "delete-exam":
+            self.delete_selected_exam()
 
     def on_input_changed(self, event):
         if event.input.id == "search":
@@ -1047,6 +1263,10 @@ class StudyTracker(App):
         self.update_statistics()
         self.update_weekly()
         self.update_pomodoro()
+
+        # Keep the HH:MM:SS exam countdown live and purge exams after their date.
+        self.refresh_exams()
+        self.last_exam_update = date.today()
 
 
 # ---------------- RUN ----------------
