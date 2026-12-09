@@ -1047,7 +1047,7 @@ class StudyTracker(App):
             bar_width = 16
             filled = round(
                 bar_width * seconds / max_seconds
-            )
+            ) if max_seconds > 0 else 0
 
             bar = Text()
             bar.append(
